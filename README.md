@@ -1,14 +1,12 @@
-# MeshChat 📡
+# MeshChat 
 
 MeshChat is a completely offline, peer-to-peer (P2P) messaging application that leverages Wi-Fi Direct to create local mesh networks. It allows users to discover nearby devices, establish decentralized connections, and chat without requiring an internet or cellular connection.
 
-## Current Checkpoint Status
-- **✅ Checkpoint 1:** Project Skeleton & Android Permissions (BLE, WiFi, Location)
-- **✅ Checkpoint 2:** Neighbor Discovery (The Radar & `NearbyService`)
-- **🚧 Checkpoint 3 (Up Next):** P2P Connection Establishment (Handshakes & State Machine)
-- **🔜 Checkpoint 4:** Direct Messaging (1-to-1)
-- **🔜 Checkpoint 5:** The Mesh Relay (Multi-Hop Routing)
-- **🔜 Checkpoint 6:** Persistence, Polish & Distribution
+## Features
+- **Offline Messaging:** Chat without internet, cellular data, or servers.
+- **P2P Discovery:** Find and connect to nearby devices using Wi-Fi Direct.
+- **Mesh Routing (Multi-Hop):** Messages route through intermediary devices to reach destinations further away.
+- **Decentralized:** No central server means privacy and autonomy.
 
 ## Environment Setup
 Follow the `INSTRUCTIONS.md` file in this directory to learn how to deploy MeshChat to your physical Android device via USB and utilize Hot Reloading. 
@@ -17,13 +15,13 @@ Follow the `INSTRUCTIONS.md` file in this directory to learn how to deploy MeshC
 
 ## Architecture
 This project is built using:
-- **React Native CLI** (JavaScript)
+- **React Native** (CLI, JavaScript)
 - **React Navigation** (Native Stack)
 - **react-native-wifi-p2p**
 
 The core domain logic lives inside `src/`.
 - `navigation/`: Routing configs
-- `screens/`: UI Presentation (Welcome, Permissions, Radar)
+- `screens/`: UI Presentation (Welcome, Permissions, Radar, Home)
 - `services/`: Native hardware wrappers (`NearbyService`)
 
 ## Running the App
