@@ -1,436 +1,232 @@
 /**
- * RadarScreen - Displays discovered Wi-Fi Direct peers
- * 
- * Shows a terminal-style radar that lists nearby devices.
- * Users can tap a device to initiate a connection.
+ * RadarScreen — Manual scan, discover peers, connect
+ *
+ * BLE already initialized by InboxScreen.
+ * User taps SCAN → discovers peers → taps peer → connects → navigates to Chat.
  */
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
-    View,
-    Text,
-    TouchableOpacity,
-    StyleSheet,
-    StatusBar,
-    FlatList,
-    Animated,
-    Alert,
-    ActivityIndicator,
+    View, Text, TouchableOpacity, StyleSheet, StatusBar,
+    FlatList, Animated, ActivityIndicator,
 } from 'react-native';
-import NearbyService from '../services/NearbyService';
-
-// Wi-Fi P2P device statuses from the library
-const DEVICE_STATUS = {
-    0: 'CONNECTED',
-    1: 'INVITED',
-    2: 'FAILED',
-    3: 'AVAILABLE',
-    4: 'UNAVAILABLE',
-};
-
-const MAX_LOG_LINES = 5;
+import BLEService from '../services/BLEService';
+import StatusBanner from '../components/StatusBanner';
 
 const RadarScreen = ({ navigation }) => {
     const [peers, setPeers] = useState([]);
-    const [isScanning, setIsScanning] = useState(false);
-    const [isConnecting, setIsConnecting] = useState(null); // MAC of device being connected
-    const [statusLog, setStatusLog] = useState(['> INITIALIZING_MODULE...']);
-    const [isBusy, setIsBusy] = useState(false); // debounce for buttons
-    const pulseAnim = useRef(new Animated.Value(0.3)).current;
-    const nearbyRef = useRef(null);
+    const [scanning, setScanning] = useState(false);
+    const [connecting, setConnecting] = useState(null);
+    const [bt, setBt] = useState('Unknown');
+    const [logs, setLogs] = useState([]);
 
-    const addLog = useCallback((msg) => {
-        setStatusLog(prev => [`> ${msg}`, ...prev].slice(0, MAX_LOG_LINES));
+    const ble = useRef(null);
+    const pulse = useRef(new Animated.Value(1)).current;
+
+    const log = useCallback((msg) => {
+        const t = new Date().toLocaleTimeString('en-US', { hour12: false });
+        setLogs(prev => [`[${t}] ${msg}`, ...prev].slice(0, 25));
     }, []);
 
-    // Pulse animation for scanning indicator
+    // Pulse animation
     useEffect(() => {
-        const pulse = Animated.loop(
-            Animated.sequence([
-                Animated.timing(pulseAnim, {
-                    toValue: 1,
-                    duration: 800,
-                    useNativeDriver: true,
-                }),
-                Animated.timing(pulseAnim, {
-                    toValue: 0.3,
-                    duration: 800,
-                    useNativeDriver: true,
-                }),
-            ]),
-        );
+        const anim = Animated.loop(Animated.sequence([
+            Animated.timing(pulse, { toValue: 1.3, duration: 1000, useNativeDriver: true }),
+            Animated.timing(pulse, { toValue: 1, duration: 1000, useNativeDriver: true }),
+        ]));
+        if (scanning) anim.start();
+        return () => anim.stop();
+    }, [scanning, pulse]);
 
-        if (isScanning) {
-            pulse.start();
-        } else {
-            pulse.stop();
-            pulseAnim.setValue(0.3);
-        }
-
-        return () => pulse.stop();
-    }, [isScanning, pulseAnim]);
-
-    // Initialize and start discovery on mount
+    // Setup subscriptions
     useEffect(() => {
-        const nearby = NearbyService.getInstance();
-        nearbyRef.current = nearby;
+        const b = BLEService.get();
+        ble.current = b;
+        log('RADAR_READY');
 
-        const setup = async () => {
-            // Initialize the module
-            const initOk = await nearby.init();
-            if (!initOk) {
-                addLog('INIT_FAILED — Check WiFi');
-                return;
-            }
-            addLog('MODULE_READY');
-
-            // Register peer update callback
-            nearby.onPeersUpdated((devices) => {
-                setPeers(devices);
-                if (devices.length > 0) {
-                    addLog(`FOUND_${devices.length}_PEER(S)`);
-                }
+        const u1 = b.on('discovery', (peer) => {
+            setPeers(prev => {
+                // ── Dedup by name: remove old entry with same name (MAC rotation) ──
+                const filtered = prev.filter(
+                    p => p.name !== peer.name || peer.name === 'MeshChat Peer'
+                );
+                // Skip if exact deviceId already present
+                if (filtered.some(p => p.deviceId === peer.deviceId)) return filtered;
+                log(`FOUND: ${peer.name} (${peer.rssi}dBm)`);
+                return [...filtered, peer];
             });
+        });
 
-            // Register connection callback
-            nearby.onConnectionChanged((info) => {
-                if (info.groupFormed) {
-                    addLog('GROUP_FORMED — CONNECTED');
-                    setIsConnecting(null);
-                }
-            });
-
-            // Start scanning
-            addLog('STARTING_DISCOVERY...');
-            const scanOk = await nearby.startDiscovery();
-            if (scanOk) {
-                setIsScanning(true);
-                addLog('SCANNING_ACTIVE');
-            } else {
-                addLog('SCAN_FAILED — WiFi must be ON');
+        const u2 = b.on('btState', (s) => {
+            setBt(s);
+            if (s === 'PoweredOff') {
+                setScanning(false);
+                setPeers([]);
+                log('BT_OFF');
             }
-        };
+        });
 
-        setup();
+        const u3 = b.on('connect', ({ deviceId, name }) => {
+            log(`CONNECTED: ${name}`);
+            setConnecting(null);
+            navigation.navigate('Chat', { peerMac: deviceId, peerName: name });
+        });
+
+        const u4 = b.on('disconnect', (id) => log(`DISCONNECTED: ${id?.slice(-5)}`));
 
         return () => {
-            // Cleanup on unmount
-            if (nearbyRef.current) {
-                nearbyRef.current.stopDiscovery();
-            }
+            if (ble.current?.scanning) ble.current.stopScan();
+            u1(); u2(); u3(); u4();
         };
-    }, [addLog]);
+    }, [log, navigation]);
 
-    // Refresh peers manually
-    const refreshPeers = async () => {
-        if (!nearbyRef.current) return;
-        addLog('REFRESHING_PEERS...');
-        const devices = await nearbyRef.current.getPeers();
-        setPeers(devices);
-        addLog(`PEERS_COUNT: ${devices.length}`);
-    };
-
-    // Toggle scanning (debounced)
-    const toggleScan = async () => {
-        if (!nearbyRef.current || isBusy) return;
-        setIsBusy(true);
-
-        try {
-            if (isScanning) {
-                await nearbyRef.current.stopDiscovery();
-                setIsScanning(false);
-                addLog('SCANNING_STOPPED');
-            } else {
-                const ok = await nearbyRef.current.startDiscovery();
-                setIsScanning(ok);
-                addLog(ok ? 'SCANNING_RESUMED' : 'SCAN_FAILED');
-            }
-        } finally {
-            setTimeout(() => setIsBusy(false), 500);
+    const doScan = async () => {
+        if (!ble.current) return;
+        if (!ble.current.initialized) {
+            log('INIT_BLE...');
+            await ble.current.init();
         }
+        setPeers([]);
+        const ok = await ble.current.startScan();
+        setScanning(ok);
+        log(ok ? 'SCANNING' : 'SCAN_FAILED');
     };
 
-    // Connect to a peer
-    const handleConnect = async (device) => {
-        if (!nearbyRef.current) return;
+    const doStop = () => {
+        ble.current?.stopScan();
+        setScanning(false);
+        log('STOPPED');
+    };
 
-        setIsConnecting(device.deviceAddress);
-        addLog(`CONNECTING_TO: ${device.deviceName || device.deviceAddress}`);
-
-        const ok = await nearbyRef.current.connectToPeer(device.deviceAddress);
-        if (ok) {
-            addLog('CONNECTION_REQUEST_SENT');
-        } else {
-            addLog('CONNECTION_FAILED');
-            setIsConnecting(null);
+    const doConnect = async (peer) => {
+        if (connecting) return;
+        setConnecting(peer.deviceId);
+        log(`CONNECTING: ${peer.name}`);
+        const result = await ble.current.connectTo(peer.deviceId);
+        if (!result) {
+            log('CONNECT_FAILED');
+            setConnecting(null);
         }
+        // If success, the 'connect' subscription handles navigation
     };
 
-    // Render a single peer item
     const renderPeer = ({ item }) => {
-        const statusText = DEVICE_STATUS[item.status] || 'UNKNOWN';
-        const isThisConnecting = isConnecting === item.deviceAddress;
-        const isConnected = item.status === 0;
-
+        const active = connecting === item.deviceId;
+        const bars = item.rssi > -60 ? '▓▓▓' : item.rssi > -80 ? '▓▓░' : '▓░░';
         return (
             <TouchableOpacity
-                style={[
-                    styles.peerItem,
-                    isConnected && styles.peerConnected,
-                ]}
-                onPress={() => {
-                    if (!isConnected && !isThisConnecting) {
-                        handleConnect(item);
-                    }
-                }}
+                style={[st.card, active && st.cardActive]}
+                onPress={() => doConnect(item)}
+                disabled={!!connecting}
                 activeOpacity={0.7}
-                disabled={isThisConnecting}
             >
-                <View style={styles.peerHeader}>
-                    <Text style={styles.peerName}>
-                        {item.deviceName || 'UNKNOWN_DEVICE'}
-                    </Text>
-                    {isThisConnecting ? (
-                        <ActivityIndicator size="small" color="#00FF00" />
-                    ) : (
-                        <Text style={[
-                            styles.peerStatus,
-                            isConnected ? styles.statusConnected : styles.statusAvailable,
-                        ]}>
-                            [{statusText}]
-                        </Text>
-                    )}
+                <View style={st.peerAvatar}>
+                    <Text style={st.peerAvatarTxt}>{(item.name || '?')[0].toUpperCase()}</Text>
                 </View>
-                <Text style={styles.peerAddress}>{item.deviceAddress}</Text>
+                <View style={{ flex: 1 }}>
+                    <Text style={st.peerName} numberOfLines={1}>{item.name}</Text>
+                    <Text style={st.peerMeta}>{bars} {item.rssi}dBm · BLE</Text>
+                </View>
+                {active
+                    ? <ActivityIndicator color="#4ade80" size="small" />
+                    : <View style={st.chevron}><Text style={{ color: '#4ade80', fontSize: 16 }}>→</Text></View>
+                }
             </TouchableOpacity>
         );
     };
 
     return (
-        <View style={styles.container}>
-            <StatusBar barStyle="light-content" backgroundColor="#000000" />
+        <View style={st.container}>
+            <StatusBar barStyle="light-content" backgroundColor="#0a0f0a" />
+            <StatusBanner />
 
             {/* Header */}
-            <View style={styles.header}>
-                <View style={styles.titleRow}>
-                    <Text style={styles.title}>RADAR</Text>
-                    <Animated.View style={[styles.scanDot, { opacity: pulseAnim }]}>
-                        <View style={[
-                            styles.dot,
-                            { backgroundColor: isScanning ? '#00FF00' : '#FF3333' },
-                        ]} />
-                    </Animated.View>
-                </View>
-                <Text style={styles.subtitle}>
-                    {isScanning ? '> SCANNING_FOR_PEERS...' : '> SCAN_PAUSED'}
-                </Text>
-            </View>
-
-            {/* Status Log */}
-            <View style={styles.logBox}>
-                {statusLog.map((log, i) => (
-                    <Text
-                        key={`${log}-${i}`}
-                        style={[styles.logText, i === 0 && styles.logLatest]}
-                    >
-                        {log}
-                    </Text>
-                ))}
-            </View>
-
-            {/* Peer List */}
-            <View style={styles.peerSection}>
-                <Text style={styles.sectionLabel}>
-                    NEARBY_DEVICES ({peers.length})
-                </Text>
-                {peers.length === 0 ? (
-                    <View style={styles.emptyState}>
-                        <Text style={styles.emptyText}>
-                            {isScanning
-                                ? 'Waiting for peers to appear...'
-                                : 'Start scanning to find devices'}
-                        </Text>
-                        <Text style={styles.emptyHint}>
-                            Make sure Wi-Fi is ON on all devices
+            <View style={st.header}>
+                <TouchableOpacity onPress={() => navigation.goBack()} style={st.back}>
+                    <Text style={{ color: '#4ade80', fontSize: 18 }}>←</Text>
+                </TouchableOpacity>
+                <View style={{ flex: 1 }}>
+                    <Text style={st.title}>RADAR</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 4 }}>
+                        <Animated.View style={[st.scanDot, {
+                            transform: [{ scale: scanning ? pulse : 1 }],
+                            backgroundColor: scanning ? '#4ade80' : '#6b7280',
+                        }]} />
+                        <Text style={[st.statusTxt, { color: scanning ? '#4ade80' : '#6b7280' }]}>
+                            {scanning ? 'SCANNING' : 'IDLE'}
                         </Text>
                     </View>
-                ) : (
-                    <FlatList
-                        data={peers}
-                        keyExtractor={(item) => item.deviceAddress}
-                        renderItem={renderPeer}
-                        contentContainerStyle={styles.peerList}
-                    />
-                )}
+                </View>
             </View>
 
-            {/* Bottom Controls */}
-            <View style={styles.controls}>
-                <TouchableOpacity
-                    style={[styles.ctrlBtn, styles.ctrlBtnHalf]}
-                    onPress={toggleScan}
-                    activeOpacity={0.7}
-                >
-                    <Text style={styles.ctrlText}>
-                        {isScanning ? '[ STOP ]' : '[ SCAN ]'}
-                    </Text>
-                </TouchableOpacity>
+            {/* Peers */}
+            <View style={{ flex: 1, paddingHorizontal: 16, paddingTop: 16 }}>
+                <Text style={st.secLabel}>NEARBY DEVICES ({peers.length})</Text>
+                <FlatList
+                    data={peers}
+                    keyExtractor={i => i.deviceId}
+                    renderItem={renderPeer}
+                    ListEmptyComponent={
+                        <View style={st.empty}>
+                            <Text style={{ fontSize: 36, marginBottom: 10 }}>📡</Text>
+                            <Text style={st.emptyTxt}>
+                                {scanning ? 'Searching for MeshChat devices...' : 'Tap SCAN to find nearby devices'}
+                            </Text>
+                        </View>
+                    }
+                />
+            </View>
 
+            {/* Console */}
+            <View style={st.console}>
+                <Text style={st.consoleLbl}>// CONSOLE</Text>
+                <FlatList
+                    data={logs}
+                    keyExtractor={(_, i) => String(i)}
+                    renderItem={({ item, index }) => (
+                        <Text style={[st.logLine, index === 0 && { color: '#22c55e' }]} numberOfLines={1}>{item}</Text>
+                    )}
+                    style={{ flex: 1 }}
+                />
+            </View>
+
+            {/* Controls */}
+            <View style={st.controls}>
                 <TouchableOpacity
-                    style={[styles.ctrlBtn, styles.ctrlBtnHalf]}
-                    onPress={refreshPeers}
+                    style={[st.btn, scanning && st.btnActive]}
+                    onPress={scanning ? doStop : doScan}
                     activeOpacity={0.7}
                 >
-                    <Text style={styles.ctrlText}>[ REFRESH ]</Text>
+                    <Text style={st.btnTxt}>{scanning ? '⏸ STOP' : '▶ SCAN'}</Text>
                 </TouchableOpacity>
             </View>
         </View>
     );
 };
 
-const styles = StyleSheet.create({
-    container: {
-        flex: 1,
-        backgroundColor: '#000000',
-        padding: 20,
-        paddingTop: 50,
-    },
-    header: {
-        marginBottom: 16,
-    },
-    titleRow: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 10,
-    },
-    title: {
-        fontFamily: 'monospace',
-        fontSize: 32,
-        fontWeight: 'bold',
-        color: '#00FF00',
-        letterSpacing: 3,
-    },
-    scanDot: {
-        marginLeft: 8,
-    },
-    dot: {
-        width: 10,
-        height: 10,
-        borderRadius: 5,
-    },
-    subtitle: {
-        fontFamily: 'monospace',
-        fontSize: 13,
-        color: '#008F11',
-        marginTop: 4,
-    },
-    logBox: {
-        backgroundColor: '#0A0A0A',
-        borderWidth: 1,
-        borderColor: '#1A1A1A',
-        padding: 10,
-        marginBottom: 16,
-        height: 100,
-        overflow: 'hidden',
-    },
-    logText: {
-        fontFamily: 'monospace',
-        fontSize: 11,
-        color: '#444444',
-        lineHeight: 16,
-    },
-    logLatest: {
-        color: '#008F11',
-    },
-    peerSection: {
-        flex: 1,
-    },
-    sectionLabel: {
-        fontFamily: 'monospace',
-        fontSize: 12,
-        color: '#555555',
-        marginBottom: 8,
-        letterSpacing: 1,
-    },
-    peerList: {
-        gap: 8,
-    },
-    peerItem: {
-        borderWidth: 1,
-        borderColor: '#222222',
-        padding: 14,
-        marginBottom: 8,
-    },
-    peerConnected: {
-        borderColor: '#00FF00',
-        backgroundColor: '#001A00',
-    },
-    peerHeader: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-    },
-    peerName: {
-        fontFamily: 'monospace',
-        fontSize: 14,
-        color: '#CCCCCC',
-        fontWeight: 'bold',
-        flex: 1,
-    },
-    peerStatus: {
-        fontFamily: 'monospace',
-        fontSize: 11,
-    },
-    statusConnected: {
-        color: '#00FF00',
-    },
-    statusAvailable: {
-        color: '#FFAA00',
-    },
-    peerAddress: {
-        fontFamily: 'monospace',
-        fontSize: 10,
-        color: '#444444',
-        marginTop: 4,
-    },
-    emptyState: {
-        flex: 1,
-        justifyContent: 'center',
-        alignItems: 'center',
-    },
-    emptyText: {
-        fontFamily: 'monospace',
-        color: '#333333',
-        fontSize: 13,
-        textAlign: 'center',
-    },
-    emptyHint: {
-        fontFamily: 'monospace',
-        color: '#222222',
-        fontSize: 11,
-        marginTop: 8,
-        textAlign: 'center',
-    },
-    controls: {
-        flexDirection: 'row',
-        gap: 10,
-        marginTop: 12,
-    },
-    ctrlBtn: {
-        borderWidth: 1,
-        borderColor: '#00FF00',
-        paddingVertical: 13,
-        alignItems: 'center',
-    },
-    ctrlBtnHalf: {
-        flex: 1,
-    },
-    ctrlText: {
-        fontFamily: 'monospace',
-        color: '#00FF00',
-        fontSize: 14,
-        fontWeight: 'bold',
-        letterSpacing: 1,
-    },
+const st = StyleSheet.create({
+    container: { flex: 1, backgroundColor: '#0a0f0a' },
+    header: { flexDirection: 'row', alignItems: 'center', padding: 16, paddingTop: 48, borderBottomWidth: 1, borderBottomColor: '#1f2937', backgroundColor: '#0d1117' },
+    back: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#111827', justifyContent: 'center', alignItems: 'center', marginRight: 12 },
+    title: { fontFamily: 'monospace', color: '#4ade80', fontSize: 18, fontWeight: 'bold', letterSpacing: 4 },
+    scanDot: { width: 8, height: 8, borderRadius: 4, marginRight: 6 },
+    statusTxt: { fontFamily: 'monospace', fontSize: 11 },
+    secLabel: { fontFamily: 'monospace', fontSize: 11, color: '#6b7280', letterSpacing: 2, marginBottom: 12 },
+    card: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#111827', borderRadius: 12, padding: 14, marginBottom: 10, borderWidth: 1, borderColor: '#1f2937' },
+    cardActive: { borderColor: '#4ade80' },
+    peerAvatar: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#166534', justifyContent: 'center', alignItems: 'center', marginRight: 12 },
+    peerAvatarTxt: { fontFamily: 'monospace', color: '#4ade80', fontSize: 16, fontWeight: 'bold' },
+    peerName: { fontFamily: 'monospace', color: '#e5e7eb', fontSize: 14, fontWeight: '600' },
+    peerMeta: { fontFamily: 'monospace', color: '#4b5563', fontSize: 11, marginTop: 3 },
+    chevron: { width: 32, height: 32, borderRadius: 16, backgroundColor: '#166534', justifyContent: 'center', alignItems: 'center' },
+    empty: { alignItems: 'center', justifyContent: 'center', paddingVertical: 40 },
+    emptyTxt: { fontFamily: 'monospace', color: '#4b5563', fontSize: 12, textAlign: 'center' },
+    console: { height: 140, borderTopWidth: 1, borderTopColor: '#1f2937', backgroundColor: '#0d1117', paddingHorizontal: 16, paddingTop: 8 },
+    consoleLbl: { fontFamily: 'monospace', fontSize: 10, color: '#374151', marginBottom: 4 },
+    logLine: { fontFamily: 'monospace', fontSize: 10, color: '#4b5563', lineHeight: 16 },
+    controls: { padding: 16, paddingBottom: 32, backgroundColor: '#0d1117', borderTopWidth: 1, borderTopColor: '#1f2937', justifyContent: 'center' },
+    btn: { paddingVertical: 14, backgroundColor: '#111827', borderRadius: 12, borderWidth: 1, borderColor: '#1f2937', alignItems: 'center' },
+    btnActive: { borderColor: '#4ade80', backgroundColor: '#0d2818' },
+    btnTxt: { fontFamily: 'monospace', color: '#4ade80', fontSize: 13, fontWeight: 'bold', letterSpacing: 1 },
 });
 
 export default RadarScreen;

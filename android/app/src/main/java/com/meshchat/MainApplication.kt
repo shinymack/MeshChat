@@ -18,13 +18,55 @@ class MainApplication : Application(), ReactApplication {
       object : DefaultReactNativeHost(this) {
         override fun getPackages(): List<ReactPackage> =
             PackageList(this).packages.apply {
-              // Packages that cannot be autolinked yet can be added manually here, for example:
-              // add(MyReactNativePackage())
+              add(ForegroundServicePackage())
+              add(BLEPeripheralPackage())
             }
 
         override fun getJSMainModuleName(): String = "index"
 
-        override fun getUseDeveloperSupport(): Boolean = BuildConfig.DEBUG
+        override fun getUseDeveloperSupport(): Boolean {
+            if (!BuildConfig.DEBUG) return false
+            
+            val prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(applicationContext)
+            val customHost = prefs.getString("debug_http_host", null)
+            
+            var hostToCheck = "10.0.2.2"
+            var portToCheck = 8081
+            if (!customHost.isNullOrEmpty()) {
+                val parts = customHost.split(":")
+                hostToCheck = parts[0]
+                if (parts.size > 1) {
+                    portToCheck = parts[1].toIntOrNull() ?: 8081
+                }
+            }
+            
+            var isMetroAvailable = false
+            val t = Thread {
+                try {
+                    val socket = java.net.Socket()
+                    if (!customHost.isNullOrEmpty()) {
+                        socket.connect(java.net.InetSocketAddress(hostToCheck, portToCheck), 200)
+                        socket.close()
+                        isMetroAvailable = true
+                        return@Thread
+                    }
+                    socket.connect(java.net.InetSocketAddress("127.0.0.1", 8081), 200)
+                    socket.close()
+                    isMetroAvailable = true
+                } catch (e: Exception) {
+                    try {
+                        val socket2 = java.net.Socket()
+                        socket2.connect(java.net.InetSocketAddress("10.0.2.2", 8081), 200)
+                        socket2.close()
+                        isMetroAvailable = true
+                    } catch (e2: Exception) { }
+                }
+            }
+            t.start()
+            t.join(300)
+            
+            return isMetroAvailable
+        }
 
         override val isNewArchEnabled: Boolean = BuildConfig.IS_NEW_ARCHITECTURE_ENABLED
         override val isHermesEnabled: Boolean = BuildConfig.IS_HERMES_ENABLED
