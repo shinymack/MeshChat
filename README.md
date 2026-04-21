@@ -52,7 +52,3 @@ bun run android
 
 Requires Android SDK, a physical Android device (BLE doesn't work in emulator).
 
-## Authors
-
-Akash Kawle · Sumedh Charjan · Vinay Gupta  
-Veermata Jijabai Technological Institute, Mumbai

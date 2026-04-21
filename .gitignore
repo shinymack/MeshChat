@@ -67,20 +67,6 @@ yarn-error.log
 
 # Project specific
 digest.txt
-INSTRUCTIONS.md
 
-# GSD planning — not for GitHub
+# GSD planning
 .planning/
-
-# Lock files (large, redundant with package.json)
-package-lock.json
-bun.lock
-
-# LaTeX build artifacts
-*.aux
-*.log
-*.out
-*.toc
-*.fls
-*.fdb_latexmk
-*.synctex.gz
