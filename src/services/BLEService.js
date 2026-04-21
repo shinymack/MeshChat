@@ -1,5 +1,5 @@
 /**
- * BLEService — Clean rewrite
+ * BLEService — Clean rewrite with Protocol + Write Queue
  *
  * Dual-role BLE transport for MeshChat.
  * Every device runs BOTH roles simultaneously:
@@ -10,14 +10,15 @@
  *   CENTRAL (react-native-ble-plx):
  *     Scans, connects, reads name, writes messages (outgoing messages).
  *
- * For bidirectional chat, BOTH devices must connect to each other as Centrals.
- * Device A → connects to B's GATT → can write messages to B.
- * Device B → connects to A's GATT → can write messages to A.
+ * Phase 1 additions:
+ *   - MessageProtocol integration (pack/unpack all messages)
+ *   - GATT write queue (one write at a time per connection, retry on failure)
  */
 import { BleManager } from 'react-native-ble-plx';
 import { NativeEventEmitter, NativeModules, Platform, PermissionsAndroid } from 'react-native';
 import { Buffer } from 'buffer';
 import StorageService from './StorageService';
+import MessageProtocol from './MessageProtocol';
 import {
     MESHCHAT_SERVICE_UUID,
     MESSAGE_CHAR_UUID,
@@ -27,6 +28,11 @@ import {
 } from '../constants/BLEConstants';
 
 const { BLEPeripheral, MeshForegroundService } = NativeModules;
+
+// ─── Write Queue Config ───
+const WRITE_TIMEOUT_MS = 5000;
+const WRITE_MAX_RETRIES = 2;
+const WRITE_RETRY_DELAY_MS = 300;
 
 // ─── Singleton ───
 let _instance = null;
@@ -54,6 +60,9 @@ class BLEService {
 
         // Chunk reassembly
         this._chunks = new Map();
+
+        // ─── Write Queue (per-connection) ───
+        this._writeQueues = new Map();  // deviceId → { queue: [], writing: false }
 
         // ─── Subscriptions (Set-based, no clobbering) ───
         this._subs = {
@@ -101,8 +110,11 @@ class BLEService {
 
                 if (state === 'PoweredOn' && this.initialized) {
                     this._bootPeripheral();
+                    // Resume auto-mesh after BLE toggle
+                    this.startAutoMesh();
                 }
                 if (state === 'PoweredOff') {
+                    this.stopAutoMesh();
                     this._teardown();
                 }
             }, true);
@@ -125,6 +137,7 @@ class BLEService {
             if (this.btState === 'PoweredOn') {
                 await this._bootPeripheral();
                 this._startFgService();
+                this.startAutoMesh();
             }
 
             return true;
@@ -198,7 +211,6 @@ class BLEService {
             return;
         }
         try {
-            // Java setup() now cleans up old GATT server first (no leaks)
             await BLEPeripheral.setup(
                 MESHCHAT_SERVICE_UUID,
                 MESSAGE_CHAR_UUID,
@@ -287,10 +299,8 @@ class BLEService {
                             p => p.name === devName
                         );
                         if (existing) {
-                            // MAC rotated — silently update internal map
                             seenThisScan.delete(existing.deviceId);
                             this.discovered.delete(existing.deviceId);
-                            // Fall through to add new entry + emit
                         }
                     }
 
@@ -322,6 +332,85 @@ class BLEService {
         } catch {}
         this.scanning = false;
         console.log('[BLE] Scan stopped');
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    //  AUTO-MESH — Continuous scan + auto-connect all peers
+    // ═════════════════════════════════════════════════════════════
+
+    /**
+     * Start continuous auto-mesh: scans for peers and auto-connects.
+     * Call once at app init. Safe to call multiple times.
+     */
+    startAutoMesh() {
+        if (this._autoMeshRunning) return;
+        this._autoMeshRunning = true;
+        this._autoConnecting = new Set(); // track in-progress connections
+        console.log('[BLE] 🌐 Auto-mesh started');
+        this._autoScanLoop();
+    }
+
+    stopAutoMesh() {
+        this._autoMeshRunning = false;
+        if (this._autoScanTimer) {
+            clearTimeout(this._autoScanTimer);
+            this._autoScanTimer = null;
+        }
+        this.stopScan();
+        console.log('[BLE] Auto-mesh stopped');
+    }
+
+    async _autoScanLoop() {
+        if (!this._autoMeshRunning) return;
+        if (this.btState !== 'PoweredOn') {
+            // BT off — retry in 3s
+            this._autoScanTimer = setTimeout(() => this._autoScanLoop(), 3000);
+            return;
+        }
+
+        // Run a scan burst
+        await this.startScan();
+
+        // After 10s of scanning, pause and auto-connect new discoveries
+        this._autoScanTimer = setTimeout(async () => {
+            this.stopScan();
+
+            // Auto-connect to all discovered but not-yet-connected peers
+            await this._autoConnectAll();
+
+            // Pause 5s then scan again
+            this._autoScanTimer = setTimeout(() => this._autoScanLoop(), 5000);
+        }, 10000);
+    }
+
+    async _autoConnectAll() {
+        const discovered = this.getDiscovered();
+
+        for (const peer of discovered) {
+            const devId = peer.deviceId;
+
+            // Skip if already connected and alive
+            if (this.connected.has(devId) && this.connected.get(devId).alive) continue;
+
+            // Skip if connection already in progress
+            if (this._autoConnecting.has(devId)) continue;
+
+            this._autoConnecting.add(devId);
+            console.log(`[BLE] 🔗 Auto-connecting to ${peer.name} (${devId})`);
+
+            try {
+                const result = await this.connectTo(devId);
+                if (result) {
+                    console.log(`[BLE] ✅ Auto-connected: ${result.name}`);
+                } else {
+                    console.log(`[BLE] ⚠ Auto-connect failed for ${peer.name}`);
+                }
+            } catch (e) {
+                console.warn(`[BLE] ⚠ Auto-connect error for ${peer.name}:`, e.message);
+            } finally {
+                this._autoConnecting.delete(devId);
+            }
+        }
     }
 
     // ═════════════════════════════════════════════════════════════
@@ -366,7 +455,6 @@ class BLEService {
                 }
             } catch (e) {
                 console.warn('[BLE] Name read failed:', e.message);
-                // Fallback to scan name
                 const p = this.discovered.get(deviceId);
                 if (p?.name && p.name !== 'MeshChat Peer') peerName = p.name;
             }
@@ -377,11 +465,15 @@ class BLEService {
             this.connected.set(device.id, peerData);
             await StorageService.savePeer(device.id, peerName);
 
+            // Init write queue for this connection
+            this._writeQueues.set(device.id, { queue: [], writing: false });
+
             // Watch for disconnect
             this.manager.onDeviceDisconnected(device.id, () => {
                 console.log(`[BLE] 🔴 Disconnected: ${peerName} (${device.id})`);
                 const pd = this.connected.get(device.id);
                 if (pd) pd.alive = false;
+                this._writeQueues.delete(device.id);
                 this._emit('disconnect', device.id);
             });
 
@@ -418,10 +510,40 @@ class BLEService {
                     this.connected.set(device.id, peerData);
                     await StorageService.savePeer(device.id, peerName);
 
+                    this._writeQueues.set(device.id, { queue: [], writing: false });
+
                     this.manager.onDeviceDisconnected(device.id, () => {
                         const pd = this.connected.get(device.id);
                         if (pd) pd.alive = false;
+                        this._writeQueues.delete(device.id);
                         this._emit('disconnect', device.id);
+                        console.log(`[BLE] ⚡ ${peerName} disconnected`);
+
+                        // Auto-reconnect if auto-mesh is running
+                        if (this._autoMeshRunning) {
+                            const retries = (this._reconnectAttempts?.get(device.id) || 0);
+                            if (retries < 3) {
+                                if (!this._reconnectAttempts) this._reconnectAttempts = new Map();
+                                this._reconnectAttempts.set(device.id, retries + 1);
+                                const delay = 2000 * (retries + 1);
+                                console.log(`[BLE] 🔄 Auto-reconnect ${peerName} in ${delay}ms (attempt ${retries + 1}/3)`);
+                                setTimeout(async () => {
+                                    if (!this._autoMeshRunning) return;
+                                    try {
+                                        const result = await this.connectTo(device.id);
+                                        if (result) {
+                                            this._reconnectAttempts?.delete(device.id);
+                                            console.log(`[BLE] ✅ Reconnected: ${result.name}`);
+                                        }
+                                    } catch (e) {
+                                        console.warn(`[BLE] ⚠ Reconnect failed: ${e.message}`);
+                                    }
+                                }, delay);
+                            } else {
+                                console.log(`[BLE] 🛑 Max reconnect attempts for ${peerName}, will retry on next scan`);
+                                this._reconnectAttempts?.delete(device.id);
+                            }
+                        }
                     });
 
                     this._emit('connect', { deviceId: device.id, name: peerName });
@@ -443,7 +565,77 @@ class BLEService {
     }
 
     // ═════════════════════════════════════════════════════════════
-    //  SEND MESSAGE
+    //  WRITE QUEUE — One GATT write at a time per connection
+    // ═════════════════════════════════════════════════════════════
+
+    /**
+     * Enqueue a write operation for a specific device.
+     * Writes execute sequentially — only one at a time per connection.
+     */
+    _enqueueWrite(deviceId, base64Data) {
+        return new Promise((resolve, reject) => {
+            let q = this._writeQueues.get(deviceId);
+            if (!q) {
+                q = { queue: [], writing: false };
+                this._writeQueues.set(deviceId, q);
+            }
+            q.queue.push({ data: base64Data, resolve, reject });
+            this._drainQueue(deviceId);
+        });
+    }
+
+    async _drainQueue(deviceId) {
+        const q = this._writeQueues.get(deviceId);
+        if (!q || q.writing || q.queue.length === 0) return;
+
+        q.writing = true;
+        const { data, resolve, reject } = q.queue.shift();
+        const peer = this.connected.get(deviceId);
+
+        if (!peer?.alive) {
+            q.writing = false;
+            reject(new Error('Peer not connected'));
+            this._drainQueue(deviceId);
+            return;
+        }
+
+        let lastErr;
+        for (let attempt = 0; attempt <= WRITE_MAX_RETRIES; attempt++) {
+            try {
+                if (attempt > 0) {
+                    await new Promise(r => setTimeout(r, WRITE_RETRY_DELAY_MS * attempt));
+                    console.log(`[BLE] ✏️ Write retry ${attempt}/${WRITE_MAX_RETRIES}`);
+                }
+
+                // Race: write vs timeout
+                await Promise.race([
+                    peer.device.writeCharacteristicWithResponseForService(
+                        MESHCHAT_SERVICE_UUID, MESSAGE_CHAR_UUID,
+                        data,
+                    ),
+                    new Promise((_, rej) =>
+                        setTimeout(() => rej(new Error('Write timeout')), WRITE_TIMEOUT_MS)
+                    ),
+                ]);
+
+                q.writing = false;
+                resolve(true);
+                this._drainQueue(deviceId);
+                return;
+            } catch (e) {
+                lastErr = e;
+            }
+        }
+
+        // All retries exhausted
+        console.error(`[BLE] ❌ Write failed after ${WRITE_MAX_RETRIES + 1} attempts:`, lastErr?.message);
+        q.writing = false;
+        reject(lastErr);
+        this._drainQueue(deviceId);
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    //  SEND MESSAGE (uses Protocol + Write Queue)
     // ═════════════════════════════════════════════════════════════
 
     async send(deviceId, text) {
@@ -453,29 +645,21 @@ class BLEService {
             return false;
         }
 
-        const msg = {
-            type: 'MSG',
-            id: `${this.myId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            sender: this.myName,
-            senderId: this.myId,
-            text,
-            ts: Date.now(),
-        };
-
+        // Pack using protocol
+        const json = MessageProtocol.pack('dm', this.myName, peer.name, text);
+        const msg = JSON.parse(json);
         this._markSeen(msg.id);
 
         try {
-            const json = JSON.stringify(msg);
             const bytes = Buffer.from(json, 'utf8');
             const chunkSize = Math.max((peer.mtu || 20) - 3, 17);
 
             if (bytes.length <= chunkSize) {
-                await peer.device.writeCharacteristicWithResponseForService(
-                    MESHCHAT_SERVICE_UUID, MESSAGE_CHAR_UUID,
-                    bytes.toString('base64'),
-                );
+                // Single write through queue
+                await this._enqueueWrite(deviceId, bytes.toString('base64'));
             } else {
-                await this._sendChunked(peer, json, chunkSize);
+                // Chunked writes through queue
+                await this._sendChunked(deviceId, json, chunkSize);
             }
 
             console.log(`[BLE] ✅ Sent to ${peer.name}: "${text.slice(0, 40)}"`);
@@ -488,7 +672,39 @@ class BLEService {
         }
     }
 
-    async _sendChunked(peer, json, maxSize) {
+    /**
+     * Broadcast a public message to ALL connected peers.
+     */
+    async sendPublic(text) {
+        const json = MessageProtocol.pack('public', this.myName, null, text);
+        const msg = JSON.parse(json);
+        this._markSeen(msg.id);
+
+        let sent = 0;
+        const peers = [...this.connected.entries()].filter(([, p]) => p.alive);
+
+        for (const [deviceId, peer] of peers) {
+            try {
+                const bytes = Buffer.from(json, 'utf8');
+                const chunkSize = Math.max((peer.mtu || 20) - 3, 17);
+
+                if (bytes.length <= chunkSize) {
+                    await this._enqueueWrite(deviceId, bytes.toString('base64'));
+                } else {
+                    await this._sendChunked(deviceId, json, chunkSize);
+                }
+                sent++;
+                console.log(`[BLE] 📢 Broadcast to ${peer.name}`);
+            } catch (e) {
+                console.warn(`[BLE] ⚠ Broadcast to ${peer.name} failed:`, e.message);
+            }
+        }
+
+        console.log(`[BLE] 📢 Public message sent to ${sent}/${peers.length} peers`);
+        return sent;
+    }
+
+    async _sendChunked(deviceId, json, maxSize) {
         const buf = Buffer.from(json, 'utf8');
         const headerBase = `CHUNK:999:999:${Date.now()}:`;
         const headerLen = Buffer.from(headerBase, 'utf8').length;
@@ -501,10 +717,8 @@ class BLEService {
             const header = `CHUNK:${i}:${total}:${msgId}:`;
             const full = Buffer.concat([Buffer.from(header, 'utf8'), slice]);
 
-            await peer.device.writeCharacteristicWithResponseForService(
-                MESHCHAT_SERVICE_UUID, MESSAGE_CHAR_UUID,
-                full.toString('base64'),
-            );
+            // Each chunk goes through the write queue
+            await this._enqueueWrite(deviceId, full.toString('base64'));
         }
         console.log(`[BLE] Chunked: ${buf.length}B → ${total} chunks`);
     }
@@ -521,12 +735,23 @@ class BLEService {
             return;
         }
 
-        try {
-            const msg = JSON.parse(text);
-            this._processMsg(msg, sourceId);
-        } catch {
-            console.warn('[BLE] Bad JSON:', text.slice(0, 60));
+        // Try protocol unpack first
+        const msg = MessageProtocol.unpack(text);
+        if (msg) {
+            this._processProtocolMsg(msg, sourceId);
+            return;
         }
+
+        // Fallback: try legacy format for backward compat during transition
+        try {
+            const legacy = JSON.parse(text);
+            if (legacy.type === 'MSG' && legacy.text) {
+                this._processLegacyMsg(legacy, sourceId);
+                return;
+            }
+        } catch {}
+
+        console.warn('[BLE] Unrecognized message:', text.slice(0, 60));
     }
 
     _handleChunk(text, sourceId) {
@@ -554,47 +779,127 @@ class BLEService {
     }
 
     /**
-     * Route an incoming message to the right peer conversation.
-     *
-     * The hard part: when someone writes to OUR GATT server (peripheral side),
-     * sourceId is THEIR MAC as seen by our Bluetooth stack — which may NOT match
-     * the MAC we used to connect to them as Central (Android MAC rotation).
-     *
-     * Resolution: match by sender name against our connected peers.
+     * Process a message in the new protocol format.
      */
-    async _processMsg(msg, sourceId) {
-        if (!msg?.id || !msg.type) return;
+    async _processProtocolMsg(msg, sourceId) {
         if (this._seen.has(msg.id)) return;
         this._markSeen(msg.id);
 
-        if (msg.type !== 'MSG') return;
+        if (msg.type === 'dm') {
+            // ── Resolve sourceId to our known peerMac ──
+            let peerMac = sourceId;
+            if (!this.connected.has(peerMac)) {
+                for (const [id, pd] of this.connected) {
+                    if (pd.name === msg.from) {
+                        peerMac = id;
+                        console.log(`[BLE] 🔗 Resolved ${sourceId} → ${id} (name="${msg.from}")`);
+                        break;
+                    }
+                }
+            }
 
-        // ── Resolve sourceId to our known peerMac ──
+            const stored = {
+                id: msg.id,
+                text: msg.payload,
+                sender: msg.from,
+                isMe: false,
+                timestamp: msg.ts || Date.now(),
+            };
+
+            await StorageService.saveMessage(peerMac, stored);
+            console.log(`[BLE] 💬 ${msg.from}: "${msg.payload.slice(0, 40)}"`);
+            this._emit('message', { msg, peerMac });
+
+        } else if (msg.type === 'public') {
+            // Public messages — store, emit, then RELAY
+            const stored = {
+                id: msg.id,
+                text: msg.payload,
+                sender: msg.from,
+                isMe: false,
+                timestamp: msg.ts || Date.now(),
+            };
+            await StorageService.savePublicMessage(stored);
+            console.log(`[BLE] 📢 ${msg.from} (hops=${msg.hops}): "${msg.payload.slice(0, 40)}"`);
+            this._emit('message', { msg, peerMac: 'public' });
+
+            // ── RELAY: Forward to all other connected peers ──
+            this._relayPublic(msg, sourceId);
+        }
+    }
+
+    /**
+     * Relay a public message to all connected peers EXCEPT the source.
+     * Decrements TTL, increments hops. Dedup cache prevents loops.
+     */
+    async _relayPublic(msg, excludeSourceId) {
+        const relayed = MessageProtocol.relay(msg);
+        if (!relayed) {
+            console.log(`[BLE] 🛑 TTL exhausted — not relaying (id=${msg.id.slice(-8)})`);
+            return;
+        }
+
+        const json = JSON.stringify(relayed);
+        const peers = [...this.connected.entries()].filter(([id, p]) =>
+            p.alive && id !== excludeSourceId
+        );
+
+        if (peers.length === 0) return;
+
+        let relayCount = 0;
+        for (const [deviceId, peer] of peers) {
+            try {
+                const bytes = Buffer.from(json, 'utf8');
+                const chunkSize = Math.max((peer.mtu || 20) - 3, 17);
+
+                if (bytes.length <= chunkSize) {
+                    await this._enqueueWrite(deviceId, bytes.toString('base64'));
+                } else {
+                    await this._sendChunked(deviceId, json, chunkSize);
+                }
+                relayCount++;
+            } catch (e) {
+                console.warn(`[BLE] ⚠ Relay to ${peer.name} failed:`, e.message);
+            }
+        }
+
+        if (relayCount > 0) {
+            console.log(`[BLE] 🔄 Relayed to ${relayCount} peer${relayCount > 1 ? 's' : ''} (ttl=${relayed.ttl}, hops=${relayed.hops})`);
+        }
+    }
+
+    /**
+     * Handle legacy format messages (from devices not yet updated).
+     * Can be removed after all devices update.
+     */
+    async _processLegacyMsg(legacy, sourceId) {
+        if (!legacy?.id) return;
+        if (this._seen.has(legacy.id)) return;
+        this._markSeen(legacy.id);
+
+        if (legacy.type !== 'MSG') return;
+
         let peerMac = sourceId;
-
-        // Strategy 1: Direct match
         if (!this.connected.has(peerMac)) {
-            // Strategy 2: Match by sender name
             for (const [id, pd] of this.connected) {
-                if (pd.name === msg.sender) {
+                if (pd.name === legacy.sender) {
                     peerMac = id;
-                    console.log(`[BLE] 🔗 Resolved ${sourceId} → ${id} (name="${msg.sender}")`);
                     break;
                 }
             }
         }
 
         const stored = {
-            id: msg.id,
-            text: msg.text,
-            sender: msg.sender || 'Peer',
+            id: legacy.id,
+            text: legacy.text,
+            sender: legacy.sender || 'Peer',
             isMe: false,
-            timestamp: msg.ts || Date.now(),
+            timestamp: legacy.ts || Date.now(),
         };
 
         await StorageService.saveMessage(peerMac, stored);
-        console.log(`[BLE] 💬 ${msg.sender}: "${msg.text.slice(0, 40)}"`);
-        this._emit('message', { msg, peerMac });
+        console.log(`[BLE] 💬 [legacy] ${legacy.sender}: "${legacy.text.slice(0, 40)}"`);
+        this._emit('message', { msg: { ...legacy, payload: legacy.text, from: legacy.sender }, peerMac });
     }
 
     _markSeen(id) {
@@ -656,6 +961,7 @@ class BLEService {
         this.connected.clear();
         this.discovered.clear();
         this._chunks.clear();
+        this._writeQueues.clear();
         this.scanning = false;
         this.advertising = false;
     }
@@ -672,6 +978,7 @@ class BLEService {
         for (const [id] of this.connected) {
             try { await this.manager.cancelDeviceConnection(id); } catch {}
         }
+        this._writeQueues.clear();
         this.manager.destroy();
         _instance = null;
     }

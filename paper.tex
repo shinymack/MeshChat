@@ -1,0 +1,528 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage{graphicx}
+\usepackage{cite}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{url}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{booktabs}
+\usetikzlibrary{positioning, fit, arrows.meta, shapes.geometric, calc, decorations.pathreplacing}
+
+\lstset{
+  basicstyle=\small\ttfamily,
+  breaklines=true,
+  frame=single,
+  backgroundcolor=\color{gray!10},
+  numbers=none,
+  xleftmargin=2pt,
+  xrightmargin=2pt,
+  aboveskip=6pt,
+  belowskip=6pt
+}
+
+\begin{document}
+
+\title{MeshChat: Offline Peer-to-Peer Messaging via Bluetooth Low Energy Mesh Networking}
+
+\author{Akash Kawle,~ Sumedh Charjan,~ and~Vinay Gupta%
+\thanks{Veermata Jijabai Technological Institute, Mumbai.%
+%Email: ackawle\_b23@et.vjti.ac.in,
+%sacharjan\_b23@et.vjti.ac.in,
+%vogupta\_b23@et.vjti.ac.in
+}}
+
+\maketitle
+
+% ══════════════════════════════════════════════════════════════
+% ABSTRACT
+% ══════════════════════════════════════════════════════════════
+\begin{abstract}
+MeshChat is an offline, decentralized messaging application for Android that enables communication without internet or cellular infrastructure using Bluetooth Low Energy~(BLE). The system employs a dual-role BLE architecture where each device simultaneously operates as both a Central scanner and a Peripheral GATT server, forming an auto-connecting mesh network. This paper presents the system architecture, a unified message protocol supporting both private and broadcast messaging, a GATT write queue for reliable message delivery, and an auto-mesh discovery system that transparently connects nearby peers without user intervention. Multi-hop message relay extends effective communication range by forwarding broadcast messages through intermediate devices. Testing across multiple Android devices demonstrates reliable message delivery within BLE range with sub-second latency and automatic recovery from connection failures.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Bluetooth Low Energy, Mesh Networking, Peer-to-Peer, Offline Messaging, GATT Server, Decentralized Communication, React Native.
+\end{IEEEkeywords}
+
+% ══════════════════════════════════════════════════════════════
+% 1. INTRODUCTION
+% ══════════════════════════════════════════════════════════════
+\section{Introduction}
+\IEEEPARstart{I}{n} disaster scenarios, remote areas, protests, or crowded events where cellular networks are unavailable, congested, or actively censored, traditional messaging applications become unusable. According to Access Now, internet shutdowns affected over 4.2 billion people across 35 countries in 2022 alone~\cite{accessnow}. MeshChat addresses this gap by providing a fully decentralized communication platform that relies entirely on Bluetooth Low Energy~(BLE) for message transport.
+
+Unlike server-dependent messaging platforms such as WhatsApp or Telegram, MeshChat connects devices directly through BLE, requiring no intermediate infrastructure --- no internet, no cellular towers, no Wi-Fi access points. Each device forms part of an ad-hoc mesh network, capable of both one-to-one private messaging and broadcast communication to all nearby peers.
+
+The key contributions of this work are:
+\begin{enumerate}
+    \item A \textbf{dual-role BLE architecture} where every device simultaneously acts as both Central and Peripheral, enabling true peer-to-peer communication without designated host devices.
+    \item A \textbf{unified message protocol} with structured packet format supporting private~(DM) and public~(broadcast) message types, with built-in fields for multi-hop relay.
+    \item An \textbf{auto-mesh system} that continuously discovers and connects to nearby peers without user intervention, providing a ``zero-configuration'' experience.
+    \item A \textbf{GATT write queue} with per-connection serialization and retry logic to ensure reliable message delivery under Android's single-write-at-a-time BLE constraint.
+    \item \textbf{Multi-hop relay} enabling broadcast messages to reach devices outside direct BLE range through intermediate nodes.
+\end{enumerate}
+
+% ══════════════════════════════════════════════════════════════
+% 2. RELATED WORK
+% ══════════════════════════════════════════════════════════════
+\section{Related Work}
+Several projects explore offline peer-to-peer communication via Bluetooth:
+
+\textbf{Bridgefy}~\cite{bridgefy} provides a commercial SDK for offline messaging via BLE but operates as a proprietary, closed-source platform. Security researchers have identified vulnerabilities in its encryption scheme, and its mesh capabilities require a critical mass of users~\cite{bridgefy_vuln}.
+
+\textbf{Briar}~\cite{briar} is an open-source messenger that supports Tor, Wi-Fi, and Bluetooth transport. However, Briar uses classic Bluetooth rather than BLE, resulting in higher power consumption and requiring explicit device pairing before communication.
+
+\textbf{BitChat}~\cite{bitchat} uses BLE mesh for anonymous messaging with the Noise Protocol Framework for end-to-end encryption. It targets ephemeral, anonymous communication and implements a dual-transport architecture with Nostr as an internet fallback.
+
+The Bluetooth SIG's \textbf{Bluetooth Mesh} standard~\cite{bt_mesh} defines a managed flooding protocol for IoT devices (lighting, sensor networks), but it is not natively supported on Android or iOS smartphones and targets machine-to-machine rather than human-to-human communication.
+
+Table~\ref{tab:comparison} summarizes the key differences between MeshChat and existing solutions.
+
+\begin{table}[h]
+\centering
+\caption{Comparison of Offline Messaging Solutions}
+\label{tab:comparison}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Feature} & \textbf{MeshChat} & \textbf{Bridgefy} & \textbf{Briar} & \textbf{BitChat} \\
+\midrule
+Open Source      & \checkmark & $\times$   & \checkmark & \checkmark \\
+BLE (Low Power)  & \checkmark & \checkmark & $\times$   & \checkmark \\
+No Pairing       & \checkmark & \checkmark & $\times$   & \checkmark \\
+Auto-Connect     & \checkmark & \checkmark & $\times$   & \checkmark \\
+Multi-hop Relay  & \checkmark & \checkmark & $\times$   & \checkmark \\
+Private DMs      & \checkmark & \checkmark & \checkmark & $\times$ \\
+E2E Encryption   & Planned    & Weak       & \checkmark & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+MeshChat distinguishes itself by being fully open-source, supporting both private 1v1 and public broadcast messaging through a single unified protocol, and providing a zero-configuration auto-mesh experience.
+
+% ══════════════════════════════════════════════════════════════
+% 3. SYSTEM ARCHITECTURE
+% ══════════════════════════════════════════════════════════════
+\section{System Architecture}
+
+\subsection{Dual-Role BLE Operation}
+The core architectural decision in MeshChat is that every device operates simultaneously in two BLE roles:
+
+\begin{itemize}
+    \item \textbf{Peripheral Role} (Java --- \texttt{BLEPeripheralModule}): Advertises presence using a MeshChat-specific Service UUID and hosts a custom GATT server. It listens for incoming connections and receives messages via characteristic writes.
+    \item \textbf{Central Role} (JavaScript --- \texttt{BLEService}): Continuously scans for MeshChat advertisements, connects to discovered peers, reads their identity, and writes outgoing messages to their GATT servers.
+\end{itemize}
+
+This dual-role approach eliminates the need for role negotiation or designated ``host'' devices --- every node is architecturally identical, as illustrated in Fig.~\ref{fig:architecture}.
+
+\begin{figure}[!t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+    node distance=0.6cm and 0.4cm,
+    box/.style={draw, rounded corners, minimum width=2.8cm, minimum height=0.7cm, align=center, font=\footnotesize},
+    layer/.style={draw, dashed, rounded corners, inner sep=10pt},
+    arrow/.style={-{Stealth[length=2mm]}, thick}
+]
+    \node[box, fill=blue!10] (ui) {UI Screens\\(Inbox / Chat / Public)};
+    \node[box, fill=blue!10, below=0.6cm of ui] (ble) {BLEService.js\\(Central Role)};
+    \node[box, fill=blue!10, left=0.4cm of ble] (proto) {Message\\Protocol};
+    \node[box, fill=blue!10, right=0.4cm of ble] (store) {Storage\\Service};
+
+    \node[layer, fit=(ui)(ble)(proto)(store), label={[font=\footnotesize\bfseries]above:React Native Layer}] (rnlayer) {};
+
+    \node[box, fill=green!10, below=1.4cm of ble] (gatt) {BLEPeripheralModule\\(Peripheral Role)};
+    \node[box, fill=green!10, right=0.4cm of gatt] (fgs) {Foreground\\Service};
+
+    \node[layer, fit=(gatt)(fgs), label={[font=\footnotesize\bfseries]above:Java Native Layer}] (javalayer) {};
+
+    \node[box, fill=orange!10, below=1.4cm of gatt] (blestack) {Android BLE Stack\\(Advertiser + Scanner + GATT)};
+
+    \draw[arrow] (ui) -- (ble);
+    \draw[arrow] (ble) -- (proto);
+    \draw[arrow] (ble) -- (store);
+    \draw[arrow] (ble) -- node[left, font=\scriptsize, pos=0.25] {Events} (gatt);
+    \draw[arrow] (gatt) -- (blestack);
+    \draw[arrow] (fgs) -- (gatt);
+\end{tikzpicture}%
+}%
+\caption{MeshChat system architecture showing layered design with React Native UI, JavaScript BLE Central, and Java Native Peripheral.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{GATT Server Design}
+The custom GATT server exposes a primary service identified by a MeshChat-specific 128-bit UUID, containing two characteristics:
+
+\begin{enumerate}
+    \item \textbf{Name Characteristic} (Read-Only): Stores the device owner's display name. Central devices read this upon connection to identify the peer without requiring prior Bluetooth pairing.
+    \item \textbf{Message Characteristic} (Write-With-Response): Acts as the message inbox. Central devices write serialized protocol packets to this characteristic. The GATT server raises a native event to the JavaScript layer upon receiving data.
+\end{enumerate}
+
+Write-With-Response was chosen over Write-Without-Response to provide delivery confirmation at the BLE transport level, despite the slight latency overhead.
+
+\subsection{Auto-Mesh Discovery}
+Traditional BLE applications require explicit user action to discover and connect to peers. MeshChat implements an \textbf{auto-mesh} system that operates continuously in the background, as shown in Fig.~\ref{fig:automesh}.
+
+\begin{figure}[!t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+    phase/.style={draw, rounded corners, minimum width=2.4cm, minimum height=1cm, align=center, thick, font=\footnotesize},
+    arrow/.style={-{Stealth[length=2.5mm]}, thick},
+]
+    \node[phase, fill=blue!15] (scan) at (0,0) {\textbf{SCAN}\\10 seconds};
+    \node[phase, fill=green!15] (connect) at (4,0) {\textbf{AUTO-}\\\textbf{CONNECT}};
+    \node[phase, fill=orange!15] (pause) at (8,0) {\textbf{PAUSE}\\5 seconds};
+
+    \draw[arrow] (scan) -- (connect);
+    \draw[arrow] (connect) -- (pause);
+    \draw[arrow] (pause) to[bend right=40] node[below=3pt, font=\scriptsize] {Repeat continuously} (scan);
+\end{tikzpicture}%
+}%
+\caption{Auto-mesh discovery cycle: 10-second scan burst, auto-connection to discovered peers, then a 5-second pause before repeating.}
+\label{fig:automesh}
+\end{figure}
+
+The cycle operates as follows:
+\begin{enumerate}
+    \item \textbf{Scan Phase} (10~seconds): The device scans for nearby BLE advertisements matching the MeshChat Service UUID using \texttt{allowDuplicates: false} to conserve battery.
+    \item \textbf{Connect Phase}: For each discovered peer not already connected, the system automatically establishes a GATT connection, negotiates MTU (requesting 512~bytes), and reads the peer's identity from the Name Characteristic.
+    \item \textbf{Pause Phase} (5~seconds): Scanning pauses to reduce battery consumption and allow the BLE radio to service existing connections.
+\end{enumerate}
+
+Disconnected peers are automatically re-discovered and re-connected on the next scan cycle, providing resilience against transient BLE disconnections.
+
+\subsubsection{Name-Based Deduplication}
+Android's BLE stack frequently rotates MAC addresses for privacy compliance. This causes the same physical device to appear under different addresses across scan cycles. MeshChat addresses this by implementing name-based deduplication: when a newly discovered device shares the same advertised name as an existing entry, the old entry is replaced rather than creating a duplicate.
+
+\subsection{Mesh Topology}
+Fig.~\ref{fig:topology} illustrates how MeshChat devices form an ad-hoc mesh network. Each device auto-connects to peers within its BLE range, and multi-hop relay extends the effective network diameter.
+
+\begin{figure}[!t]
+\centering
+\resizebox{0.85\columnwidth}{!}{%
+\begin{tikzpicture}[
+    device/.style={draw, circle, minimum size=1.1cm, thick, font=\footnotesize\bfseries},
+    conn/.style={thick, gray!70},
+    noconn/.style={dotted, thin, red!50},
+]
+    \node[device, fill=green!20] (a) at (0,1.8) {A};
+    \node[device, fill=blue!20] (b) at (3,3) {B};
+    \node[device, fill=yellow!20] (c) at (3,0.6) {C};
+    \node[device, fill=red!20] (d) at (6,1.8) {D};
+    \node[device, fill=purple!20] (e) at (6,3.6) {E};
+
+    \draw[conn] (a) -- (b);
+    \draw[conn] (a) -- (c);
+    \draw[conn] (b) -- (c);
+    \draw[conn] (b) -- (d);
+    \draw[conn] (b) -- (e);
+    \draw[conn] (d) -- (e);
+
+    \draw[noconn] (a) -- (d);
+    \draw[noconn] (c) -- (d);
+\end{tikzpicture}%
+}%
+\caption{Mesh topology: solid gray lines are BLE connections; dotted red lines indicate out-of-range pairs. B relays between \{A,C\} and \{D,E\}.}
+\label{fig:topology}
+\end{figure}
+
+% ══════════════════════════════════════════════════════════════
+% 4. MESSAGE PROTOCOL
+% ══════════════════════════════════════════════════════════════
+\section{Message Protocol}
+
+\subsection{Packet Format}
+MeshChat defines a unified JSON-based message protocol for all communication. Every message --- whether a private DM or a public broadcast --- uses the same packet structure, shown in Fig.~\ref{fig:packet}.
+
+\begin{figure}[!t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+    field/.style={draw, minimum height=0.7cm, align=center, font=\footnotesize\ttfamily, inner sep=4pt},
+]
+    % Row 1: id, from, type, to (total width = 8cm)
+    \node[field, fill=green!15, minimum width=2.4cm] (id) at (0,0) {id};
+    \node[field, fill=blue!15, minimum width=2cm, right=-\pgflinewidth of id] (from) {from};
+    \node[field, fill=yellow!15, minimum width=1.6cm, right=-\pgflinewidth of from] (type) {type};
+    \node[field, fill=orange!15, minimum width=2cm, right=-\pgflinewidth of type] (to) {to};
+
+    % Row 2: payload, ts
+    \node[field, fill=purple!10, minimum width=6cm, below=0.25cm of id.south west, anchor=north west] (payload) {payload (message text)};
+    \node[field, fill=gray!15, minimum width=2cm, right=-\pgflinewidth of payload] (ts) {ts};
+
+    % Row 3: ttl, hops
+    \node[field, fill=red!10, minimum width=1.2cm, below=0.25cm of payload.south west, anchor=north west] (ttl) {ttl};
+    \node[field, fill=cyan!10, minimum width=1.2cm, right=-\pgflinewidth of ttl] (hops) {hops};
+
+    % Labels above row 1
+    \node[above=0.15cm of id, font=\scriptsize, gray] {unique ID};
+    \node[above=0.15cm of from, font=\scriptsize, gray] {sender};
+    \node[above=0.15cm of type, font=\scriptsize, gray] {dm$|$pub};
+    \node[above=0.15cm of to, font=\scriptsize, gray] {recipient};
+
+    \draw[decorate, decoration={brace, mirror, amplitude=5pt, raise=3pt}] (ttl.south west) -- (hops.south east) node[midway, below=8pt, font=\scriptsize] {Relay control};
+\end{tikzpicture}%
+}%
+\caption{Protocol packet structure. All fields are JSON-serialized. The \texttt{ttl} and \texttt{hops} fields enable multi-hop relay.}
+\label{fig:packet}
+\end{figure}
+
+Key design decisions:
+\begin{itemize}
+    \item \texttt{type} distinguishes between private messages (\texttt{"dm"}) directed to a specific peer and broadcast messages (\texttt{"public"}) sent to all connected peers.
+    \item \texttt{ttl} (Time-To-Live) starts at 7 and is decremented at each relay hop, preventing infinite propagation in the mesh.
+    \item \texttt{hops} tracks the number of intermediate nodes the message has traversed.
+    \item \texttt{id} is a unique identifier (format: \texttt{timestamp-randomhex}) enabling deduplication --- a rolling cache of the last 500 message IDs prevents reprocessing.
+\end{itemize}
+
+\subsection{Private Message Flow}
+When a user sends a private message:
+\begin{enumerate}
+    \item A protocol packet is created with \texttt{type:~"dm"} and \texttt{to} set to the recipient's composite identifier (\texttt{nickname::deviceName}).
+    \item The packet is JSON-serialized, Base64-encoded, and enqueued in the per-connection GATT write queue.
+    \item The write queue processes the operation sequentially, retrying up to 2 times with 300ms backoff on failure.
+    \item On the receiving end, the GATT server fires a write event, the JavaScript layer deserializes the packet, persists it to local storage, and updates the UI.
+\end{enumerate}
+
+\subsection{Public Broadcast and Multi-Hop Relay}
+Public messages follow a fan-out pattern with multi-hop relay capability, as illustrated in Fig.~\ref{fig:relay}:
+\begin{enumerate}
+    \item The sender creates a packet with \texttt{type:~"public"} and \texttt{to:~null}.
+    \item The packet is sent to \textit{every} connected peer through their respective write queues.
+    \item Each receiving device stores the message locally, displays it in the UI, then checks the relay condition.
+    \item If \texttt{ttl~>~0}, the device creates a relayed copy (\texttt{ttl~-=~1}, \texttt{hops~+=~1}) and forwards it to all its connected peers \textit{excluding} the source.
+    \item The deduplication cache prevents loops --- if a device has already processed a message ID, the relay is silently dropped.
+\end{enumerate}
+
+\begin{figure}[!t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+    device/.style={draw, circle, minimum size=1.2cm, thick, font=\normalsize\bfseries},
+    arrow/.style={-{Stealth[length=3mm]}, thick},
+]
+    \node[device, fill=green!20] (a) at (0,0) {A};
+    \node[device, fill=yellow!20] (b) at (4,0) {B};
+    \node[device, fill=red!20] (c) at (8,0) {C};
+
+    % Connection lines (below)
+    \draw[dotted, thick, gray] (a) -- (b);
+    \draw[dotted, thick, gray] (b) -- (c);
+
+    % Out of range (curved below)
+    \draw[dotted, thick, red!50] (a) to[bend right=35] node[below=2pt, font=\scriptsize, red!70] {Out of range} (c);
+
+    % Message arrows (curved above, with separated labels)
+    \draw[arrow, blue] (a) to[bend left=20] (b);
+    \node[above=0.6cm of b, xshift=-2cm, font=\scriptsize, blue] {ttl=7, hops=0};
+
+    \draw[arrow, orange, dashed] (b) to[bend left=20] (c);
+    \node[above=0.6cm of b, xshift=2cm, font=\scriptsize, orange] {ttl=6, hops=1};
+
+    % Role labels
+    \node[below=0.5cm of a, font=\footnotesize] {Sender};
+    \node[below=0.5cm of b, font=\footnotesize] {Relay};
+    \node[below=0.5cm of c, font=\footnotesize] {Receiver};
+\end{tikzpicture}%
+}%
+\caption{Multi-hop relay: A's broadcast reaches C through B. TTL is decremented and hops incremented at each relay node.}
+\label{fig:relay}
+\end{figure}
+
+\subsection{Message Chunking}
+BLE has a restrictive default Maximum Transmission Unit~(MTU) of approximately 20~bytes. MeshChat addresses this through a two-stage approach:
+
+\begin{enumerate}
+    \item \textbf{MTU Negotiation}: Upon connection, the Central requests an MTU of 512~bytes (the Android maximum). In testing, most modern devices successfully negotiate this value, eliminating chunking for typical chat messages (under 400~bytes when serialized).
+    \item \textbf{Dynamic Chunking}: If a serialized message exceeds the negotiated MTU minus 3~bytes (ATT protocol overhead), the payload is split into chunks with headers: \texttt{CHUNK:seq:total:msg\_id:data}. The receiving device maintains a reassembly buffer keyed by message ID and reconstructs the full message when all chunks arrive.
+\end{enumerate}
+
+% ══════════════════════════════════════════════════════════════
+% 5. IMPLEMENTATION
+% ══════════════════════════════════════════════════════════════
+\section{Implementation}
+
+\subsection{Technology Stack}
+MeshChat is implemented as a hybrid mobile application, as summarized in Table~\ref{tab:stack}.
+
+\begin{table}[!t]
+\centering
+\caption{Technology Stack}
+\label{tab:stack}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Component} & \textbf{Technology} \\
+\midrule
+UI Framework       & React Native 0.73.4 \\
+BLE Central        & react-native-ble-plx \\
+BLE Peripheral     & Custom Java (BluetoothGattServer) \\
+Storage            & AsyncStorage \\
+Background Service & Android Foreground Service \\
+Protocol           & JSON over BLE GATT \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The Peripheral role is implemented as a custom Java native module because no React Native library provides GATT server capabilities. The module directly accesses Android's \texttt{BluetoothGattServer} API and communicates with the JavaScript layer through React Native's event bridge.
+
+\subsection{GATT Write Queue}
+Android's BLE stack can only process one GATT write operation at a time per connection. Concurrent writes result in silent failures --- a critical reliability issue for a messaging application.
+
+MeshChat implements a per-connection write queue, as shown in Fig.~\ref{fig:writequeue}:
+
+\begin{figure}[!t]
+\centering
+\resizebox{0.9\columnwidth}{!}{%
+\begin{tikzpicture}[
+    node distance=0.6cm,
+    block/.style={draw, rounded corners, minimum width=2.5cm, minimum height=0.7cm, align=center, font=\footnotesize, thick},
+    decision/.style={draw, diamond, minimum width=1.8cm, minimum height=1cm, align=center, font=\footnotesize, thick, inner sep=2pt},
+    arrow/.style={-{Stealth[length=2mm]}, thick},
+]
+    \node[block, fill=blue!15] (enqueue) {Message Enqueued};
+    \node[decision, fill=yellow!15, below=0.7cm of enqueue] (writing) {Queue\\busy?};
+    \node[block, fill=green!15, below left=0.8cm and 0.8cm of writing] (write) {GATT Write};
+    \node[block, fill=gray!15, below right=0.8cm and 0.8cm of writing] (wait) {Wait in Queue};
+    \node[decision, fill=yellow!15, below=0.7cm of write] (result) {Success?};
+    \node[block, fill=red!15,   below left=0.7cm  and 0.5cm of result] (retry) {Retry (max~2)};
+    \node[block, fill=green!20, below right=0.7cm and 0.5cm of result] (done)  {Done --- Next};
+
+    \draw[arrow] (enqueue) -- (writing);
+    \draw[arrow] (writing) -- node[above left,  font=\scriptsize] {No}  (write);
+    \draw[arrow] (writing) -- node[above right, font=\scriptsize] {Yes} (wait);
+    \draw[arrow] (write) -- (result);
+    \draw[arrow] (result) -- node[above left,  font=\scriptsize] {No}  (retry);
+    \draw[arrow] (result) -- node[above right, font=\scriptsize] {Yes} (done);
+    % wait -> write: simple horizontal at the same level
+    \draw[arrow] (wait.west) -- (write.east);
+    % retry -> write: straight up (retry is far left, misses result entirely),
+    %                 then jog right into write.west — no box crossings
+    \draw[arrow] (retry.north) |- (write.west);
+\end{tikzpicture}%
+}%
+\caption{Per-connection GATT write queue with retry logic. Each connection maintains its own queue to prevent write clobbering.}
+\label{fig:writequeue}
+\end{figure}
+
+Each connected device has its own queue. Writes are serialized --- a new write begins only after the previous one completes or fails. Failed writes are retried up to 2 times with increasing delay ($300\text{ms} \times \text{attempt}$). A 5-second timeout prevents indefinite blocking on unresponsive connections.
+
+\subsection{Foreground Service}
+Android aggressively terminates background processes to conserve battery. MeshChat uses an Android Foreground Service with a persistent notification to maintain BLE operations:
+
+\begin{itemize}
+    \item The service displays a non-dismissible notification: ``MeshChat --- Listening for nearby messages.''
+    \item It returns \texttt{START\_STICKY}, instructing the OS to restart the service if it is killed.
+    \item The \texttt{foregroundServiceType} is set to \texttt{connectedDevice}, required by Android 14+ for BLE operations.
+    \item BLE scanning, advertising, and GATT server hosting continue while the screen is locked.
+\end{itemize}
+
+\subsection{Bluetooth Toggle Recovery}
+When the user toggles Bluetooth off and on, MeshChat automatically recovers:
+\begin{enumerate}
+    \item \textbf{PoweredOff}: All connections are torn down, scan operations and the auto-mesh loop are stopped, and discovered peers are cleared.
+    \item \textbf{PoweredOn}: The GATT server is re-initialized, BLE advertising resumes, and the auto-mesh scan/connect cycle restarts --- all without user intervention.
+\end{enumerate}
+
+\subsection{Auto-Reconnect}
+When a connected peer disconnects unexpectedly, MeshChat schedules automatic reconnection attempts:
+\begin{itemize}
+    \item Up to 3 retry attempts per peer.
+    \item Exponential backoff: $2\text{s} \times \text{attempt number}$ (2s, 4s, 6s).
+    \item If all retries fail, the peer is re-discovered on the next auto-mesh scan cycle.
+    \item Successful reconnection resets the retry counter.
+\end{itemize}
+
+% ══════════════════════════════════════════════════════════════
+% 6. TESTING AND RESULTS
+% ══════════════════════════════════════════════════════════════
+\section{Testing and Results}
+
+\subsection{Test Environment}
+Testing was conducted using two Samsung Galaxy devices and one OnePlus device, all running Android 12--14 with Bluetooth 5.0+ support. Before each test session, all devices were placed in airplane mode with only Bluetooth manually re-enabled.
+
+\subsection{Results}
+Table~\ref{tab:results} summarizes the key performance observations.
+
+\begin{table}[!t]
+\centering
+\caption{Testing Results Across Multiple Android Devices}
+\label{tab:results}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Metric} & \textbf{Observation} \\
+\midrule
+Auto-connect latency      & 10--15 seconds \\
+Message delivery latency  & 1--2 seconds \\
+MTU negotiation           & 512 bytes (all devices) \\
+Samsung GATT 133 error    & Resolved by auto-retry \\
+MAC address rotation      & Handled by name dedup \\
+Max concurrent connections & 7 (Android limit) \\
+Reconnect success rate    & 95\% within 3 attempts \\
+Public relay hop count    & Verified up to 2 hops \\
+Battery impact (1 hour)   & $\sim$5\% drain \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Key Observations}
+\begin{itemize}
+    \item \textbf{Connection Stability}: Connections remained stable for extended periods ($>$30 minutes) when devices were within range. Transient disconnections caused by interference were resolved by the auto-reconnect mechanism within 2--6 seconds.
+    \item \textbf{Samsung GATT 133}: Samsung devices occasionally report GATT error code 133 (generic failure) on the first connection attempt. This is a well-documented Android BLE issue. MeshChat's automatic retry after a 1-second delay resolves it in all observed cases.
+    \item \textbf{Multi-hop Relay}: Public messages were successfully relayed through one intermediate device, with TTL correctly decremented and the deduplication cache preventing message loops.
+    \item \textbf{OEM Variations}: Different manufacturers exhibit varying BLE scan duty cycles and advertising intervals, causing auto-discovery times to range from 8 to 20 seconds.
+\end{itemize}
+
+% ══════════════════════════════════════════════════════════════
+% 7. LIMITATIONS
+% ══════════════════════════════════════════════════════════════
+\section{Current Limitations}
+\begin{itemize}
+    \item \textbf{Range}: BLE communication is limited to approximately 10--30 meters in typical indoor environments, though multi-hop relay extends the effective network diameter.
+    \item \textbf{Connection Limit}: Android supports approximately 7 simultaneous BLE connections, bounding the direct mesh size per device.
+    \item \textbf{Security}: The current implementation transmits messages in JSON plaintext. End-to-end encryption is required before deployment in security-sensitive scenarios.
+    \item \textbf{Platform}: The Peripheral role GATT server is implemented as a Java native module, limiting the current implementation to Android. An iOS port would require a CoreBluetooth implementation.
+\end{itemize}
+
+% ══════════════════════════════════════════════════════════════
+% 8. CONCLUSION AND FUTURE WORK
+% ══════════════════════════════════════════════════════════════
+\section{Conclusion and Future Work}
+MeshChat demonstrates the viability of using Bluetooth Low Energy for decentralized, serverless communication. The dual-role architecture, unified message protocol, auto-mesh discovery, and multi-hop relay provide a robust foundation for offline messaging that requires zero configuration.
+
+Future work includes integrating the \textbf{Noise Protocol Framework} for end-to-end encryption, porting the GATT server to \textbf{iOS via CoreBluetooth} for cross-platform mesh networking, implementing \textbf{store-and-forward} to cache messages for temporarily offline peers, and extending relay to support \textbf{private DM routing} through intermediate nodes with a lightweight routing protocol.
+
+\section*{Acknowledgment}
+The authors would like to thank their professors and colleagues for their guidance and support during the development of this project.
+
+% ══════════════════════════════════════════════════════════════
+% REFERENCES
+% ══════════════════════════════════════════════════════════════
+\begin{thebibliography}{7}
+\bibitem{ble_spec}
+Bluetooth Special Interest Group, \emph{Bluetooth Core Specification v5.3}, 2021.
+
+\bibitem{bridgefy}
+Bridgefy, ``Bridgefy SDK --- Offline Communication,'' \url{https://bridgefy.me}, 2024.
+
+\bibitem{bridgefy_vuln}
+M. Albrecht et al., ``Practically-exploitable Cryptographic Vulnerabilities in Matrix and Bridgefy,'' \emph{IEEE Symposium on Security and Privacy}, 2022.
+
+\bibitem{briar}
+Briar Project, ``Briar --- Secure Messaging, Anywhere,'' \url{https://briarproject.org}, 2024.
+
+\bibitem{bitchat}
+BitChat, ``Anonymous BLE Mesh Chat,'' \url{https://bitchat.free}, 2025.
+
+\bibitem{bt_mesh}
+Bluetooth SIG, ``Bluetooth Mesh Networking --- An Introduction for Developers,'' 2019.
+
+\bibitem{accessnow}
+Access Now, ``Internet shutdowns in 2022: the \#KeepItOn report,'' 2023.
+
+\bibitem{rn_ble_plx}
+dotIntent, ``react-native-ble-plx,'' \url{https://github.com/dotintent/react-native-ble-plx}, 2024.
+\end{thebibliography}
+
+\end{document}

@@ -1,10 +1,10 @@
 /**
- * InboxScreen — Conversation list + BLE init on mount
+ * InboxScreen — Conversation list + nearby peers + BLE auto-mesh
  */
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
     View, Text, TouchableOpacity, StyleSheet, StatusBar,
-    FlatList, Alert,
+    FlatList, Alert, SectionList,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import StorageService from '../services/StorageService';
@@ -13,35 +13,75 @@ import StatusBanner from '../components/StatusBanner';
 
 const InboxScreen = ({ navigation }) => {
     const [convos, setConvos] = useState([]);
+    const [nearbyPeers, setNearbyPeers] = useState([]);
     const [username, setUsername] = useState('');
     const [peerCount, setPeerCount] = useState(0);
     const didInit = useRef(false);
 
-    // Init BLE once (silent, BitChat-style)
+    // Init BLE + auto-mesh once
     useEffect(() => {
         if (didInit.current) return;
         didInit.current = true;
-        BLEService.get().init();
+        const ble = BLEService.get();
+        ble.init().then(() => {
+            ble.startAutoMesh();
+        });
     }, []);
 
-    // Track connected peer count
+    // Track peer changes in real time
     useEffect(() => {
         const ble = BLEService.get();
-        const update = () => setPeerCount(ble.connectedCount());
+        const update = () => {
+            setPeerCount(ble.connectedCount());
+            updateNearby();
+        };
         const u1 = ble.on('connect', update);
         const u2 = ble.on('disconnect', update);
-        const u3 = ble.on('btState', (s) => { if (s === 'PoweredOff') setPeerCount(0); });
-        return () => { u1(); u2(); u3(); };
+        const u3 = ble.on('discovery', () => {
+            setPeerCount(ble.connectedCount());
+        });
+        const u4 = ble.on('btState', (s) => {
+            if (s === 'PoweredOff') {
+                setPeerCount(0);
+                setNearbyPeers([]);
+            }
+        });
+        return () => { u1(); u2(); u3(); u4(); };
+    }, []);
+
+    // Get connected peers that don't have a conversation yet
+    const updateNearby = useCallback(async () => {
+        const ble = BLEService.get();
+        const conversations = await StorageService.getConversations();
+        const convoMacs = new Set(conversations.map(c => c.peerMac));
+        const convoNames = new Set(conversations.map(c => c.peerName?.toLowerCase()));
+
+        const nearby = [];
+        const seenNames = new Set();
+        for (const [deviceId, peer] of ble.connected) {
+            const peerName = peer.name || 'MeshChat Peer';
+            const nameLower = peerName.toLowerCase();
+            // Skip if already in conversations (by mac OR name) or already listed
+            if (peer.alive && !convoMacs.has(deviceId) && !convoNames.has(nameLower) && !seenNames.has(nameLower)) {
+                seenNames.add(nameLower);
+                nearby.push({
+                    deviceId,
+                    name: peerName,
+                });
+            }
+        }
+        setNearbyPeers(nearby);
+        setConvos(conversations);
     }, []);
 
     // Reload on focus
     useFocusEffect(useCallback(() => {
         (async () => {
-            setConvos(await StorageService.getConversations());
             setUsername(await StorageService.getUsername() || 'MeshUser');
             setPeerCount(BLEService.get().connectedCount());
+            await updateNearby();
         })();
-    }, []));
+    }, [updateNearby]));
 
     const del = (mac, name) => Alert.alert(
         'Delete Conversation', `Remove all messages with ${name}?`,
@@ -49,7 +89,7 @@ const InboxScreen = ({ navigation }) => {
             { text: 'Cancel', style: 'cancel' },
             { text: 'Delete', style: 'destructive', onPress: async () => {
                 await StorageService.deleteConversation(mac);
-                setConvos(await StorageService.getConversations());
+                await updateNearby();
             }},
         ],
     );
@@ -66,7 +106,7 @@ const InboxScreen = ({ navigation }) => {
         return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     };
 
-    const renderItem = ({ item }) => (
+    const renderConvo = ({ item }) => (
         <TouchableOpacity
             style={st.item}
             onPress={() => navigation.navigate('Chat', { peerMac: item.peerMac, peerName: item.peerName })}
@@ -87,6 +127,25 @@ const InboxScreen = ({ navigation }) => {
         </TouchableOpacity>
     );
 
+    const renderNearby = ({ item }) => (
+        <TouchableOpacity
+            style={st.item}
+            onPress={() => navigation.navigate('Chat', { peerMac: item.deviceId, peerName: item.name })}
+            activeOpacity={0.7}
+        >
+            <View style={[st.avatar, { backgroundColor: '#1e3a5f' }]}>
+                <Text style={st.avatarTxt}>{item.name[0].toUpperCase()}</Text>
+            </View>
+            <View style={st.info}>
+                <View style={st.row}>
+                    <Text style={st.name} numberOfLines={1}>{item.name}</Text>
+                </View>
+                <Text style={[st.preview, { color: '#4ade80' }]}>Online — tap to chat</Text>
+            </View>
+            <View style={[st.dot, { backgroundColor: '#4ade80' }]} />
+        </TouchableOpacity>
+    );
+
     return (
         <View style={st.container}>
             <StatusBar barStyle="light-content" backgroundColor="#0a0f0a" />
@@ -103,49 +162,61 @@ const InboxScreen = ({ navigation }) => {
             </View>
 
             <View style={st.peerRow}>
-                <View style={[st.dot, { backgroundColor: peerCount > 0 ? '#4ade80' : '#4b5563' }]} />
+                <View style={[st.statusDot, { backgroundColor: peerCount > 0 ? '#4ade80' : '#4b5563' }]} />
                 <Text style={[st.peerTxt, { color: peerCount > 0 ? '#4ade80' : '#4b5563' }]}>
-                    {peerCount > 0 ? `${peerCount} peer${peerCount > 1 ? 's' : ''} connected` : 'No peers connected'}
+                    {peerCount > 0 ? `${peerCount} peer${peerCount > 1 ? 's' : ''} connected` : 'Scanning for nearby peers...'}
                 </Text>
             </View>
 
-            <View style={st.secRow}>
-                <View style={st.secDot} />
-                <Text style={st.secLabel}>CONVERSATIONS ({convos.length})</Text>
-            </View>
-
-            {/* Public Channel — Coming Soon */}
+            {/* Public Channel */}
             <TouchableOpacity
                 style={[st.item, st.pubItem]}
-                onPress={() => Alert.alert('Coming Soon', 'Public Channel is under construction. Stay tuned! 📡')}
+                onPress={() => navigation.navigate('PublicChat')}
                 activeOpacity={0.7}
             >
-                <View style={[st.avatar, { backgroundColor: '#1f2937' }]}>
-                    <Text style={{ fontSize: 20 }}>📢</Text>
+                <View style={[st.avatar, { backgroundColor: '#1e3a5f' }]}>
+                    <Text style={{ fontSize: 20 }}>📡</Text>
                 </View>
                 <View style={st.info}>
                     <View style={st.row}>
-                        <Text style={[st.name, { color: '#6b7280' }]}>Public Channel</Text>
-                        <View style={st.soonBadge}><Text style={st.soonTxt}>SOON</Text></View>
+                        <Text style={[st.name, { color: '#60a5fa' }]}>Public Channel</Text>
                     </View>
-                    <Text style={[st.preview, { fontStyle: 'italic' }]}>Broadcast to all nearby mesh peers</Text>
+                    <Text style={st.preview}>Broadcast to all nearby mesh peers</Text>
                 </View>
             </TouchableOpacity>
+
+            {/* Nearby (auto-connected, no chat history yet) */}
+            {nearbyPeers.length > 0 && (
+                <>
+                    <View style={st.secRow}>
+                        <View style={[st.secDot, { backgroundColor: '#60a5fa' }]} />
+                        <Text style={st.secLabel}>NEARBY ({nearbyPeers.length})</Text>
+                    </View>
+                    <FlatList
+                        data={nearbyPeers}
+                        keyExtractor={i => i.deviceId}
+                        renderItem={renderNearby}
+                        scrollEnabled={false}
+                    />
+                </>
+            )}
+
+            {/* Conversations */}
+            <View style={[st.secRow, nearbyPeers.length > 0 && { marginTop: 8 }]}>
+                <View style={st.secDot} />
+                <Text style={st.secLabel}>CONVERSATIONS ({convos.length})</Text>
+            </View>
 
             {convos.length === 0 ? (
                 <View style={st.empty}>
                     <Text style={{ fontSize: 48, marginBottom: 16 }}>📡</Text>
                     <Text style={st.emptyTitle}>No conversations yet</Text>
-                    <Text style={st.emptySub}>Tap + to find nearby devices</Text>
+                    <Text style={st.emptySub}>Nearby peers will appear above automatically</Text>
                 </View>
             ) : (
-                <FlatList data={convos} keyExtractor={i => i.peerMac} renderItem={renderItem}
-                    contentContainerStyle={{ paddingHorizontal: 16 }} />
+                <FlatList data={convos} keyExtractor={i => i.peerMac} renderItem={renderConvo}
+                    contentContainerStyle={{ paddingBottom: 8 }} />
             )}
-
-            <TouchableOpacity style={st.fab} onPress={() => navigation.navigate('Radar')} activeOpacity={0.7}>
-                <Text style={st.fabTxt}>+</Text>
-            </TouchableOpacity>
         </View>
     );
 };
@@ -157,13 +228,13 @@ const st = StyleSheet.create({
     user: { fontFamily: 'monospace', fontSize: 24, fontWeight: 'bold', color: '#4ade80', marginTop: 2 },
     settingsBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#111827', justifyContent: 'center', alignItems: 'center', borderWidth: 1, borderColor: '#1f2937' },
     peerRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 24, paddingBottom: 16, gap: 6 },
-    dot: { width: 6, height: 6, borderRadius: 3 },
+    statusDot: { width: 6, height: 6, borderRadius: 3 },
     peerTxt: { fontFamily: 'monospace', fontSize: 11 },
-    secRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 24, marginBottom: 8, gap: 8 },
+    secRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 24, marginBottom: 6, marginTop: 2, gap: 8 },
     secDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: '#4ade80' },
     secLabel: { fontFamily: 'monospace', fontSize: 11, color: '#4b5563', letterSpacing: 2 },
     item: { flexDirection: 'row', alignItems: 'center', padding: 14, marginBottom: 4, marginHorizontal: 16, borderRadius: 10, backgroundColor: '#111827', borderWidth: 1, borderColor: '#1f2937' },
-    pubItem: { borderStyle: 'dashed', opacity: 0.6, marginBottom: 12 },
+    pubItem: { marginBottom: 8 },
     avatar: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#166534', justifyContent: 'center', alignItems: 'center', marginRight: 14 },
     avatarTxt: { fontFamily: 'monospace', fontSize: 18, fontWeight: 'bold', color: '#4ade80' },
     info: { flex: 1 },
@@ -173,13 +244,10 @@ const st = StyleSheet.create({
     preview: { fontFamily: 'monospace', fontSize: 12, color: '#6b7280' },
     badge: { backgroundColor: '#166534', borderRadius: 10, paddingHorizontal: 8, paddingVertical: 3, minWidth: 28, alignItems: 'center', marginLeft: 10 },
     badgeTxt: { fontFamily: 'monospace', fontSize: 10, fontWeight: 'bold', color: '#4ade80' },
-    soonBadge: { backgroundColor: '#1f2937', borderRadius: 4, paddingHorizontal: 6, paddingVertical: 2 },
-    soonTxt: { fontFamily: 'monospace', fontSize: 8, fontWeight: 'bold', color: '#6b7280', letterSpacing: 1 },
+    dot: { width: 10, height: 10, borderRadius: 5, marginLeft: 10 },
     empty: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 40 },
     emptyTitle: { fontFamily: 'monospace', fontSize: 16, fontWeight: 'bold', color: '#9ca3af', marginBottom: 8 },
     emptySub: { fontFamily: 'monospace', fontSize: 12, color: '#4b5563', textAlign: 'center' },
-    fab: { position: 'absolute', bottom: 28, right: 28, width: 60, height: 60, borderRadius: 30, backgroundColor: '#22c55e', justifyContent: 'center', alignItems: 'center', elevation: 8 },
-    fabTxt: { fontSize: 28, fontWeight: 'bold', color: '#0a0f0a', marginTop: -2 },
 });
 
 export default InboxScreen;

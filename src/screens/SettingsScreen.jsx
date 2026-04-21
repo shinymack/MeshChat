@@ -301,6 +301,21 @@ const SettingsScreen = ({ navigation }) => {
                     </TouchableOpacity>
                 </View>
 
+                {/* Advanced */}
+                <View style={styles.section}>
+                    <Text style={styles.sectionLabel}>ADVANCED</Text>
+                    <TouchableOpacity
+                        style={[styles.permBtn, styles.permBtnSecondary]}
+                        onPress={() => navigation.navigate('Radar')}
+                        activeOpacity={0.7}
+                    >
+                        <Text style={styles.permBtnSecondaryText}>Manual Radar (Debug)</Text>
+                    </TouchableOpacity>
+                    <Text style={[styles.hint, { marginTop: 6 }]}>
+                        Manually scan and connect to nearby devices
+                    </Text>
+                </View>
+
                 {/* About Section */}
                 <View style={styles.section}>
                     <Text style={styles.sectionLabel}>ABOUT</Text>

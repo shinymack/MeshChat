@@ -8,6 +8,7 @@ import InboxScreen from '../screens/InboxScreen';
 import SettingsScreen from '../screens/SettingsScreen';
 import RadarScreen from '../screens/RadarScreen';
 import ChatScreen from '../screens/ChatScreen';
+import PublicChatScreen from '../screens/PublicChatScreen';
 
 const Stack = createNativeStackNavigator();
 
@@ -28,6 +29,7 @@ const AppNavigator = () => {
                 <Stack.Screen name="Settings" component={SettingsScreen} />
                 <Stack.Screen name="Radar" component={RadarScreen} />
                 <Stack.Screen name="Chat" component={ChatScreen} />
+                <Stack.Screen name="PublicChat" component={PublicChatScreen} />
             </Stack.Navigator>
         </NavigationContainer>
     );

@@ -1,4 +1,4 @@
-/**
+w/**
  * ChatScreen — 1v1 BLE messaging
  *
  * Loads history on mount. Subscribes to incoming messages.
@@ -11,6 +11,7 @@ import {
     ActivityIndicator,
 } from 'react-native';
 import BLEService from '../services/BLEService';
+import MessageProtocol from '../services/MessageProtocol';
 import StorageService from '../services/StorageService';
 import StatusBanner from '../components/StatusBanner';
 
@@ -40,8 +41,8 @@ const ChatScreen = ({ route, navigation }) => {
 
         // Incoming messages
         const u1 = ble.on('message', ({ msg, peerMac: from }) => {
-            if (from === peerMac || msg.sender === peerName) {
-                const m = { id: msg.id, text: msg.text, sender: msg.sender, isMe: false, timestamp: msg.ts || Date.now() };
+            if (from === peerMac || msg.from === peerName) {
+                const m = { id: msg.id, text: msg.payload || msg.text, sender: msg.from || msg.sender, isMe: false, timestamp: msg.ts || Date.now() };
                 setMsgs(prev => prev.some(x => x.id === m.id) ? prev : [...prev, m]);
             }
         });
@@ -67,7 +68,7 @@ const ChatScreen = ({ route, navigation }) => {
         const ble = BLEService.get();
         const t = text.trim();
         const m = {
-            id: `${ble.myId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            id: MessageProtocol.createId(),
             text: t, sender: myName, isMe: true, timestamp: Date.now(),
         };
         setMsgs(prev => [...prev, m]);
